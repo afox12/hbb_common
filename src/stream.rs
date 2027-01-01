@@ -61,6 +61,38 @@ impl Stream {
     }
 
     #[inline]
+    pub async fn send_bytes_priority(&mut self, bytes: bytes::Bytes) -> ResultType<()> {
+        match self {
+            #[cfg(feature = "webrtc")]
+            Stream::WebRTC(s) => s.send_bytes_priority(bytes).await,
+            Stream::WebSocket(s) => s.send_bytes(bytes).await,
+            Stream::Tcp(s) => s.send_bytes(bytes).await,
+        }
+    }
+
+    #[inline]
+    pub async fn send_bytes_unreliable(&mut self, bytes: bytes::Bytes) -> ResultType<()> {
+        match self {
+            #[cfg(feature = "webrtc")]
+            Stream::WebRTC(s) => s.send_bytes_unreliable(bytes).await,
+            Stream::WebSocket(s) => s.send_bytes(bytes).await,
+            Stream::Tcp(s) => s.send_bytes(bytes).await,
+        }
+    }
+
+    #[inline]
+    pub async fn send_priority(&mut self, msg: &impl protobuf::Message) -> ResultType<()> {
+        self.send_bytes_priority(bytes::Bytes::from(msg.write_to_bytes()?))
+            .await
+    }
+
+    #[inline]
+    pub async fn send_unreliable(&mut self, msg: &impl protobuf::Message) -> ResultType<()> {
+        self.send_bytes_unreliable(bytes::Bytes::from(msg.write_to_bytes()?))
+            .await
+    }
+
+    #[inline]
     pub async fn send_raw(&mut self, bytes: Vec<u8>) -> ResultType<()> {
         match self {
             #[cfg(feature = "webrtc")]

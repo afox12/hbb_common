@@ -26,6 +26,7 @@ use std::time::Duration;
 use webrtc::api::setting_engine::SettingEngine;
 use webrtc::api::APIBuilder;
 use webrtc::data::data_channel::DataChannel as DetachedDataChannel;
+use webrtc::data_channel::data_channel_init::RTCDataChannelInit;
 use webrtc::data_channel::RTCDataChannel;
 use webrtc::ice::mdns::MulticastDnsMode;
 use webrtc::ice_transport::ice_candidate::RTCIceCandidateInit;
@@ -103,6 +104,62 @@ pub struct WebRTCStream {
     // Shared by every clone, the `SESSIONS` entry included, because the receive path runs off a
     // clone and the bound is about the pc, not about one handle.
     max_recv_message: Arc<AtomicUsize>,
+    // Optional ordered, reliable interactive lane ("rt-prio") on its own SCTP stream so small
+    // input, cursor, and QoS probes bypass large fragmented frames in flight on "bootstrap".
+    prio_lane: Arc<AuxLane>,
+    // Optional unordered, 0-retransmit datagram lane ("rt-audio") for sequenced real-time audio.
+    audio_lane: Arc<AuxLane>,
+}
+
+#[derive(Default)]
+struct AuxLane {
+    open: AtomicBool,
+    disabled: AtomicBool,
+    dc: Mutex<Option<Arc<RTCDataChannel>>>,
+    detached: Mutex<Option<Arc<DetachedDataChannel>>>,
+    recv_state: Mutex<RecvState>,
+}
+
+impl AuxLane {
+    fn is_usable(&self) -> bool {
+        self.open.load(Ordering::Acquire) && !self.disabled.load(Ordering::Acquire)
+    }
+
+    async fn disable(&self) {
+        self.disabled.store(true, Ordering::Release);
+        self.open.store(false, Ordering::Release);
+        *self.detached.lock().await = None;
+    }
+
+    async fn detached_dc(&self) -> Option<Arc<DetachedDataChannel>> {
+        if !self.is_usable() {
+            return None;
+        }
+        {
+            let cache = self.detached.lock().await;
+            if let Some(dc) = cache.as_ref() {
+                return Some(dc.clone());
+            }
+        }
+        let raw = self.dc.lock().await.clone()?;
+        let dc = raw.detach().await.ok()?;
+        if !self.is_usable() {
+            return None;
+        }
+        let mut cache = self.detached.lock().await;
+        if let Some(existing) = cache.as_ref() {
+            return Some(existing.clone());
+        }
+        *cache = Some(dc.clone());
+        Some(dc)
+    }
+
+    async fn close(&self) {
+        self.disable().await;
+        if let Some(dc) = self.dc.lock().await.take() {
+            let _ = dc.close().await;
+        }
+    }
 }
 
 /// Whether a pc `new_inner` built is still wanted, shared by every `NewStreamHandoff` handed out
@@ -153,6 +210,10 @@ const SCRATCH_REFILL: usize = 4 * RECV_BUF_SIZE;
 const FRAG_MORE: u8 = 1;
 /// Fragment header byte: final (or only) fragment of a logical message.
 const FRAG_END: u8 = 0;
+/// Auxiliary ordered+reliable DataChannel label for small latency-sensitive control/input packets.
+const PRIO_CHANNEL_LABEL: &str = "rt-prio";
+/// Auxiliary unordered 0-retransmit DataChannel label for sequenced real-time audio packets.
+const AUDIO_CHANNEL_LABEL: &str = "rt-audio";
 /// Largest logical message this transport will send or reassemble, and the memory an
 /// unauthenticated peer can make a receiver hold. Kept at parity with TCP on purpose: one session
 /// moves between both paths, so a transport-specific ceiling would kill it on the other one.
@@ -254,6 +315,8 @@ impl Clone for WebRTCStream {
             rx_probe: self.rx_probe.clone(),
             disconnected: self.disconnected.clone(),
             max_recv_message: self.max_recv_message.clone(),
+            prio_lane: self.prio_lane.clone(),
+            audio_lane: self.audio_lane.clone(),
         }
     }
 }
@@ -702,6 +765,9 @@ impl WebRTCStream {
             })
         }));
 
+        let prio_lane = Arc::new(AuxLane::default());
+        let audio_lane = Arc::new(AuxLane::default());
+
         let bootstrap_dc = if start_local_offer {
             let dc_open_notify = notify_tx.clone();
             // Create a data channel with label "bootstrap"
@@ -718,6 +784,55 @@ impl WebRTCStream {
                 let _ = dc_open_notify.send(WebRTCConnectionState::Open);
                 Box::pin(async {})
             }));
+
+            // Open auxiliary priority and unreliable-audio lanes via in-band DCEP (adds 0 SDP
+            // bytes). Legacy peers reject extra channels via `close_unbound_channel`, which fires
+            // `on_close` here and leaves `bootstrap` unaffected.
+            if let Ok(pdc) = pc.create_data_channel(PRIO_CHANNEL_LABEL, None).await {
+                *prio_lane.dc.lock().await = Some(pdc.clone());
+                let lane_open = prio_lane.clone();
+                pdc.on_open(Box::new(move || {
+                    if !lane_open.disabled.load(Ordering::Acquire) {
+                        lane_open.open.store(true, Ordering::Release);
+                    }
+                    Box::pin(async {})
+                }));
+                let lane_close = prio_lane.clone();
+                pdc.on_close(Box::new(move || {
+                    let lane = lane_close.clone();
+                    Box::pin(async move {
+                        lane.disable().await;
+                    })
+                }));
+            }
+            if let Ok(adc) = pc
+                .create_data_channel(
+                    AUDIO_CHANNEL_LABEL,
+                    Some(RTCDataChannelInit {
+                        ordered: Some(false),
+                        max_retransmits: Some(0),
+                        ..Default::default()
+                    }),
+                )
+                .await
+            {
+                *audio_lane.dc.lock().await = Some(adc.clone());
+                let lane_open = audio_lane.clone();
+                adc.on_open(Box::new(move || {
+                    if !lane_open.disabled.load(Ordering::Acquire) {
+                        lane_open.open.store(true, Ordering::Release);
+                    }
+                    Box::pin(async {})
+                }));
+                let lane_close = audio_lane.clone();
+                adc.on_close(Box::new(move || {
+                    let lane = lane_close.clone();
+                    Box::pin(async move {
+                        lane.disable().await;
+                    })
+                }));
+            }
+
             dc
         } else {
             // Wait for the data channel to be created by the remote peer
@@ -730,14 +845,76 @@ impl WebRTCStream {
             // Register data channel creation handling
             let dc_open_notify = notify_tx.clone();
             let stream_for_dc = stream.clone();
-            // The remote may open any number of channels; only the first is ever bound.
+            let prio_for_dc = prio_lane.clone();
+            let audio_for_dc = audio_lane.clone();
+            // Primary and auxiliary slots each bind at most once; unknown channels are rejected.
             let dc_bound = Arc::new(AtomicBool::new(false));
+            let prio_bound = Arc::new(AtomicBool::new(false));
+            let audio_bound = Arc::new(AtomicBool::new(false));
             pc.on_data_channel(Box::new(move |dc: Arc<RTCDataChannel>| {
                 let d_label = dc.label().to_owned();
                 let dc_open_notify2 = dc_open_notify.clone();
                 let stream_for_dc_clone = stream_for_dc.clone();
+                let prio_for_dc = prio_for_dc.clone();
+                let audio_for_dc = audio_for_dc.clone();
                 let dc_bound = dc_bound.clone();
+                let prio_bound = prio_bound.clone();
+                let audio_bound = audio_bound.clone();
                 Box::pin(async move {
+                    if d_label == PRIO_CHANNEL_LABEL {
+                        if !dc.ordered()
+                            || dc.max_retransmits().is_some()
+                            || dc.max_packet_lifetime().is_some()
+                            || prio_bound.swap(true, Ordering::SeqCst)
+                        {
+                            log::warn!("Rejecting WebRTC prio data channel {}", d_label);
+                            Self::close_unbound_channel(dc);
+                            return;
+                        }
+                        *prio_for_dc.dc.lock().await = Some(dc.clone());
+                        let lane_open = prio_for_dc.clone();
+                        dc.on_open(Box::new(move || {
+                            if !lane_open.disabled.load(Ordering::Acquire) {
+                                lane_open.open.store(true, Ordering::Release);
+                            }
+                            Box::pin(async {})
+                        }));
+                        let lane_close = prio_for_dc.clone();
+                        dc.on_close(Box::new(move || {
+                            let lane = lane_close.clone();
+                            Box::pin(async move {
+                                lane.disable().await;
+                            })
+                        }));
+                        return;
+                    }
+                    if d_label == AUDIO_CHANNEL_LABEL {
+                        if dc.ordered()
+                            || dc.max_retransmits() != Some(0)
+                            || dc.max_packet_lifetime().is_some()
+                            || audio_bound.swap(true, Ordering::SeqCst)
+                        {
+                            log::warn!("Rejecting WebRTC audio data channel {}", d_label);
+                            Self::close_unbound_channel(dc);
+                            return;
+                        }
+                        *audio_for_dc.dc.lock().await = Some(dc.clone());
+                        let lane_open = audio_for_dc.clone();
+                        dc.on_open(Box::new(move || {
+                            if !lane_open.disabled.load(Ordering::Acquire) {
+                                lane_open.open.store(true, Ordering::Release);
+                            }
+                            Box::pin(async {})
+                        }));
+                        let lane_close = audio_for_dc.clone();
+                        dc.on_close(Box::new(move || {
+                            let lane = lane_close.clone();
+                            Box::pin(async move {
+                                lane.disable().await;
+                            })
+                        }));
+                        return;
+                    }
                     // Reassembly is sound only on an ordered, fully-reliable channel: the fragment
                     // header has no sequence number, so a reorder or a loss silently merges
                     // messages. webrtc-rs takes these from the unauthenticated REMOTE's DCEP OPEN.
@@ -752,9 +929,9 @@ impl WebRTCStream {
                         Self::close_unbound_channel(dc);
                         return;
                     }
-                    // Bind the first channel only. `detached` caches the first detached handle
-                    // for the life of the stream, so rebinding would leave teardown closing a
-                    // channel that send/recv no longer use; worse, a second channel's `on_open`
+                    // Bind the first primary channel only. `detached` caches the first detached
+                    // handle for the life of the stream, so rebinding would leave teardown closing
+                    // a channel that send/recv no longer use; worse, a second channel's `on_open`
                     // would push Open onto the same watch and re-arm a session already latched
                     // Closed — and that watch gates both `send_bytes_inner` and `next()`.
                     if dc_bound.swap(true, Ordering::SeqCst) {
@@ -776,6 +953,8 @@ impl WebRTCStream {
 
         // This will notify you when the peer has connected/disconnected
         let stream_for_close = stream.clone();
+        let prio_for_close = prio_lane.clone();
+        let audio_for_close = audio_lane.clone();
         // Weak, not strong: a handler stored inside the pc that captured a strong
         // `Arc<RTCPeerConnection>` forms a pc -> internal -> handler -> pc cycle that `close()`
         // never breaks (it only fires the handler) and no `Drop` clears, permanently leaking every
@@ -790,6 +969,8 @@ impl WebRTCStream {
         let disconnected_for_state = disconnected.clone();
         pc.on_peer_connection_state_change(Box::new(move |s: RTCPeerConnectionState| {
             let stream_for_close2 = stream_for_close.clone();
+            let prio_for_close2 = prio_for_close.clone();
+            let audio_for_close2 = audio_for_close.clone();
             let on_connection_notify = notify_tx.clone();
             let pc_for_close2 = pc_for_close.clone();
             let disconnected_for_state = disconnected_for_state.clone();
@@ -805,6 +986,8 @@ impl WebRTCStream {
                         let _ =
                             on_connection_notify.send(WebRTCConnectionState::Closed(s.to_string()));
                         log::debug!("WebRTC session closing due to {}", s);
+                        prio_for_close2.close().await;
+                        audio_for_close2.close().await;
                         let stream = stream_for_close2.lock().await.clone();
                         let _ = stream.close().await;
                         log::debug!("WebRTC session stream closed");
@@ -906,6 +1089,8 @@ impl WebRTCStream {
             rx_probe: RxProbe::new(),
             disconnected,
             max_recv_message: Arc::new(AtomicUsize::new(MAX_RECV_MESSAGE)),
+            prio_lane,
+            audio_lane,
         };
         // Insert into the session cache, but never `await pc.close()` while holding this lock:
         // `close()` fires the peer-connection-state handler inline, which itself locks SESSIONS,
@@ -1266,6 +1451,78 @@ impl WebRTCStream {
     }
 
     #[inline]
+    pub fn has_priority_lane(&self) -> bool {
+        self.prio_lane.is_usable()
+    }
+
+    #[inline]
+    pub fn has_audio_lane(&self) -> bool {
+        self.audio_lane.is_usable()
+    }
+
+    #[inline]
+    pub async fn send_priority(&mut self, msg: &impl Message) -> ResultType<()> {
+        self.send_bytes_priority(Bytes::from(msg.write_to_bytes()?))
+            .await
+    }
+
+    #[inline]
+    pub async fn send_unreliable(&mut self, msg: &impl Message) -> ResultType<()> {
+        self.send_bytes_unreliable(Bytes::from(msg.write_to_bytes()?))
+            .await
+    }
+
+    /// Send a latency-sensitive message (`<= MAX_FRAGMENT_PAYLOAD`) over the dedicated ordered
+    /// `"rt-prio"` SCTP stream once peer authentication (`set_key`) has completed, bypassing any
+    /// multi-fragment video or file message currently in flight on `"bootstrap"`. Falls back
+    /// transparently to `"bootstrap"` for pre-auth packets, large payloads, or legacy peers.
+    pub async fn send_bytes_priority(&mut self, bytes: Bytes) -> ResultType<()> {
+        if self.is_secured() && bytes.len() <= MAX_FRAGMENT_PAYLOAD {
+            if let Some(dc) = self.prio_lane.detached_dc().await {
+                if self.try_write_single_aux_frame(&dc, &bytes).await.is_ok() {
+                    return Ok(());
+                }
+                self.prio_lane.disable().await;
+            }
+        }
+        self.send_bytes(bytes).await
+    }
+
+    /// Send a real-time sequenced datagram (`<= MAX_FRAGMENT_PAYLOAD`, e.g. Opus audio) over the
+    /// unordered 0-retransmit `"rt-audio"` DataChannel when open and authenticated, falling back
+    /// to `send_bytes_priority` otherwise.
+    pub async fn send_bytes_unreliable(&mut self, bytes: Bytes) -> ResultType<()> {
+        if self.is_secured() && bytes.len() <= MAX_FRAGMENT_PAYLOAD {
+            if let Some(dc) = self.audio_lane.detached_dc().await {
+                if self.try_write_single_aux_frame(&dc, &bytes).await.is_ok() {
+                    return Ok(());
+                }
+                self.audio_lane.disable().await;
+            }
+        }
+        self.send_bytes_priority(bytes).await
+    }
+
+    async fn try_write_single_aux_frame(
+        &self,
+        dc: &DetachedDataChannel,
+        bytes: &Bytes,
+    ) -> ResultType<()> {
+        let mut framed = BytesMut::with_capacity(1 + bytes.len());
+        framed.put_u8(FRAG_END);
+        framed.put_slice(bytes.as_ref());
+        let payload = framed.freeze();
+        if self.send_timeout > 0 {
+            timeout(Duration::from_millis(self.send_timeout), dc.write(&payload))
+                .await
+                .map_err(|_| Error::new(ErrorKind::TimedOut, "WebRTC aux write timeout"))??;
+        } else {
+            dc.write(&payload).await?;
+        }
+        Ok(())
+    }
+
+    #[inline]
     async fn wait_for_connect_result(&mut self) -> ResultType<()> {
         loop {
             match self.state_notify.borrow().clone() {
@@ -1422,6 +1679,74 @@ impl WebRTCStream {
         Ok(())
     }
 
+    async fn read_channel_message(
+        dc: &DetachedDataChannel,
+        recv_state: &Mutex<RecvState>,
+        rx_probe: &RxProbe,
+        max_recv_message: &AtomicUsize,
+        single_frame_only: bool,
+    ) -> Option<Result<BytesMut, Error>> {
+        let mut st = recv_state.lock().await;
+        loop {
+            let RecvState { acc, scratch } = &mut *st;
+            if scratch.len() < RECV_BUF_SIZE {
+                scratch.resize(SCRATCH_REFILL, 0);
+            }
+            let n = match dc.read(&mut scratch[..RECV_BUF_SIZE]).await {
+                Ok(n) => n,
+                Err(err) => {
+                    *acc = BytesMut::new();
+                    return Some(Err(Error::new(
+                        ErrorKind::Other,
+                        format!("data channel read error: {}", err),
+                    )));
+                }
+            };
+            if n > 0 {
+                rx_probe.add(n);
+            }
+            if n == 0 {
+                *acc = BytesMut::new();
+                return None;
+            }
+            let header = scratch[0];
+            let bad = match header {
+                FRAG_END => None,
+                FRAG_MORE if single_frame_only => {
+                    Some("FRAG_MORE is not permitted on unfragmented datagram lane".to_owned())
+                }
+                FRAG_MORE if n > 1 => None,
+                FRAG_MORE => Some("FRAG_MORE fragment carries no payload".to_owned()),
+                other => Some(format!(
+                    "fragment header {other} is neither FRAG_END nor FRAG_MORE"
+                )),
+            };
+            if let Some(why) = bad {
+                *acc = BytesMut::new();
+                return Some(Err(Error::new(
+                    ErrorKind::InvalidData,
+                    format!("WebRTC {why}"),
+                )));
+            }
+            if acc.len() + (n - 1) > max_recv_message.load(Ordering::Relaxed) {
+                *acc = BytesMut::new();
+                return Some(Err(Error::new(
+                    ErrorKind::InvalidData,
+                    "WebRTC reassembled message exceeded maximum frame size",
+                )));
+            }
+            if header == FRAG_END && acc.is_empty() {
+                scratch.advance(1);
+                return Some(Ok(scratch.split_to(n - 1)));
+            }
+            acc.extend_from_slice(&scratch[1..n]);
+            if header == FRAG_END {
+                let msg = acc.split();
+                return Some(Ok(msg));
+            }
+        }
+    }
+
     #[inline]
     pub async fn next(&mut self) -> Option<Result<BytesMut, Error>> {
         if let Err(err) = self.wait_for_connect_result().await {
@@ -1435,91 +1760,102 @@ impl WebRTCStream {
                 return Some(Err(Error::new(ErrorKind::Other, err.to_string())));
             }
         };
-        // Held across `dc.read().await` on purpose, against the usual "no locks across await"
-        // rule: it is what makes the single reader this reassembly requires (see the field) an
-        // exclusion rather than a convention. Releasing it around the read would admit exactly
-        // the second reader that corrupts `acc`. The cost — a would-be second reader blocking
-        // until a packet arrives — is a state the design does not permit anyway.
-        let mut st = self.recv_state.lock().await;
         loop {
-            let RecvState { acc, scratch } = &mut *st;
-            if scratch.len() < RECV_BUF_SIZE {
-                scratch.resize(SCRATCH_REFILL, 0);
-            }
-            let n = match dc.read(&mut scratch[..RECV_BUF_SIZE]).await {
-                Ok(n) => n,
-                Err(err) => {
-                    // Release the partial message, as the framing-violation paths below do: the
-                    // buffer can hold up to the cap and `recv_state` outlives this call through
-                    // the `SESSIONS` clone.
-                    *acc = BytesMut::new();
-                    self.close_detached();
-                    return Some(Err(Error::new(
-                        ErrorKind::Other,
-                        format!("data channel read error: {}", err),
-                    )));
+            // Only poll auxiliary lanes once peer identity binding (`set_key`) has succeeded so
+            // pre-authentication handshake messages stay strictly on `"bootstrap"`.
+            let secured = self.is_secured();
+            let prio_dc = if secured {
+                self.prio_lane.detached_dc().await
+            } else {
+                None
+            };
+            let audio_dc = if secured {
+                self.audio_lane.detached_dc().await
+            } else {
+                None
+            };
+
+            tokio::select! {
+                biased;
+
+                res = async {
+                    match prio_dc.as_ref() {
+                        Some(pdc) => {
+                            Self::read_channel_message(
+                                pdc,
+                                &self.prio_lane.recv_state,
+                                &self.rx_probe,
+                                &self.max_recv_message,
+                                false,
+                            )
+                            .await
+                        }
+                        None => std::future::pending().await,
+                    }
+                }, if prio_dc.is_some() => {
+                    match res {
+                        Some(Ok(msg)) => return Some(Ok(msg)),
+                        Some(Err(err)) if err.kind() == ErrorKind::InvalidData => {
+                            self.close_detached();
+                            return Some(Err(err));
+                        }
+                        None | Some(Err(_)) => {
+                            // Auxiliary channel closed/reset (e.g. legacy peer rejected it);
+                            // retire the lane and keep the session running on `"bootstrap"`.
+                            self.prio_lane.disable().await;
+                            continue;
+                        }
+                    }
                 }
-            };
-            // Before the framing checks below: a fragment that turns out to be malformed still
-            // proves the peer sent it, which is all this counter claims.
-            if n > 0 {
-                self.rx_probe.add(n);
-            }
-            if n == 0 {
-                // Not exclusively a stream reset: webrtc-data maps the empty-message PPIDs to
-                // n == 0 as well and `read` drops the flag that would separate them. Both mean
-                // nothing frameable follows, so treat them alike but not as a clean remote close.
-                log::debug!("WebRTC data channel ended (reset or empty message)");
-                *acc = BytesMut::new();
-                self.close_detached();
-                return None;
-            }
-            // Both would otherwise read as "more fragments". The payload-less FRAG_MORE is the
-            // nastier one: it adds nothing to `acc`, so the cap below never trips and the loop
-            // spins for as long as the peer keeps sending.
-            let header = scratch[0];
-            let bad = match header {
-                FRAG_END => None,
-                FRAG_MORE if n > 1 => None,
-                FRAG_MORE => Some("FRAG_MORE fragment carries no payload".to_owned()),
-                other => Some(format!(
-                    "fragment header {other} is neither FRAG_END nor FRAG_MORE"
-                )),
-            };
-            if let Some(why) = bad {
-                *acc = BytesMut::new();
-                self.close_detached();
-                return Some(Err(Error::new(
-                    ErrorKind::InvalidData,
-                    format!("WebRTC {why}"),
-                )));
-            }
-            // Bound BEFORE growing: this framing carries no length, so an oversize message is only
-            // discovered by accumulating it, and checking after the append would let `BytesMut`'s
-            // reallocate-and-copy hold the old and the new buffer at once.
-            if acc.len() + (n - 1) > self.max_recv_message.load(Ordering::Relaxed) {
-                // Release the buffer, don't just truncate it: by definition it is near the cap
-                // here, and `recv_state` outlives this call through the `SESSIONS` clone.
-                *acc = BytesMut::new();
-                self.close_detached();
-                return Some(Err(Error::new(
-                    ErrorKind::InvalidData,
-                    "WebRTC reassembled message exceeded maximum frame size",
-                )));
-            }
-            // A message that arrived whole is handed over as a slice of the read buffer: no
-            // allocation and no copy, which is every input event and most audio packets.
-            if header == FRAG_END && acc.is_empty() {
-                scratch.advance(1);
-                return Some(Ok(scratch.split_to(n - 1)));
-            }
-            acc.extend_from_slice(&scratch[1..n]);
-            if header == FRAG_END {
-                // Split, not take: the caller has dropped the message by the time the next
-                // fragment lands, so `reserve` reclaims this allocation instead of regrowing it
-                // from nothing for every fragmented frame.
-                let msg = acc.split();
-                return Some(Ok(msg));
+
+                res = async {
+                    match audio_dc.as_ref() {
+                        Some(adc) => {
+                            Self::read_channel_message(
+                                adc,
+                                &self.audio_lane.recv_state,
+                                &self.rx_probe,
+                                &self.max_recv_message,
+                                true,
+                            )
+                            .await
+                        }
+                        None => std::future::pending().await,
+                    }
+                }, if audio_dc.is_some() => {
+                    match res {
+                        Some(Ok(msg)) => return Some(Ok(msg)),
+                        Some(Err(err)) if err.kind() == ErrorKind::InvalidData => {
+                            self.close_detached();
+                            return Some(Err(err));
+                        }
+                        None | Some(Err(_)) => {
+                            self.audio_lane.disable().await;
+                            continue;
+                        }
+                    }
+                }
+
+                res = Self::read_channel_message(
+                    &dc,
+                    &self.recv_state,
+                    &self.rx_probe,
+                    &self.max_recv_message,
+                    false,
+                ) => {
+                    match res {
+                        Some(Ok(msg)) => return Some(Ok(msg)),
+                        Some(Err(err)) => {
+                            self.close_detached();
+                            return Some(Err(err));
+                        }
+                        None => {
+                            log::debug!("WebRTC data channel ended (reset or empty message)");
+                            self.close_detached();
+                            return None;
+                        }
+                    }
+                }
             }
         }
     }
@@ -2840,5 +3176,110 @@ IHR5cCBzcmZseCByYWRkciAwLjAuMC4wIHJwb3J0IDY0MDA4XHJcbmE9ZW5kLW9mLWNhbmRpZGF0ZXNc
         timeout(Duration::from_secs(40), connect)
             .await
             .expect("concurrent WebRTC sends did not complete in time");
+    }
+
+    #[tokio::test]
+    async fn test_webrtc_priority_and_audio_lanes_bypass_bootstrap_hol_and_fallback_cleanly() {
+        use crate::sodiumoxide::crypto::secretbox::Key;
+        let body = async {
+            let (mut offerer, mut answerer) = connect_loopback().await;
+            let dummy_key = Key([7u8; 32]);
+            offerer.set_key(dummy_key.clone());
+            answerer.set_key(dummy_key);
+
+            for _ in 0..100 {
+                if offerer.has_priority_lane()
+                    && offerer.has_audio_lane()
+                    && answerer.has_priority_lane()
+                    && answerer.has_audio_lane()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(offerer.has_priority_lane() && offerer.has_audio_lane());
+
+            // Inject the first half (FRAG_MORE) of a large frame on `"bootstrap"` without its tail,
+            // simulating packet-loss/fragmentation HOL stall on the bulk video/file stream.
+            let boot_dc = offerer.detached_dc().await.unwrap();
+            let mut half1 = BytesMut::with_capacity(1 + 1024);
+            half1.put_u8(FRAG_MORE);
+            half1.put_slice(&[0xEE; 1024]);
+            boot_dc.write(&half1.freeze()).await.unwrap();
+
+            // While `"bootstrap"` is mid-reassembly, both `"rt-prio"` and `"rt-audio"` deliver immediately!
+            offerer
+                .send_bytes_priority(Bytes::from_static(b"mouse-click"))
+                .await
+                .unwrap();
+            let got_prio = timeout(Duration::from_secs(5), answerer.next())
+                .await
+                .expect("priority packet blocked behind incomplete bootstrap message")
+                .unwrap()
+                .unwrap();
+            assert_eq!(&got_prio[..], b"mouse-click");
+
+            offerer
+                .send_bytes_unreliable(Bytes::from_static(b"opus-frame-1"))
+                .await
+                .unwrap();
+            let got_audio = timeout(Duration::from_secs(5), answerer.next())
+                .await
+                .expect("audio datagram blocked behind incomplete bootstrap message")
+                .unwrap()
+                .unwrap();
+            assert_eq!(&got_audio[..], b"opus-frame-1");
+
+            // Now complete the `"bootstrap"` frame (FRAG_END); reassembly finishes intact!
+            let mut half2 = BytesMut::with_capacity(1 + 512);
+            half2.put_u8(super::FRAG_END);
+            half2.put_slice(&[0xFF; 512]);
+            boot_dc.write(&half2.freeze()).await.unwrap();
+            let got_boot = timeout(Duration::from_secs(5), answerer.next())
+                .await
+                .expect("bootstrap reassembly failed after aux bypass")
+                .unwrap()
+                .unwrap();
+            assert_eq!(got_boot.len(), 1536);
+            assert!(got_boot[..1024].iter().all(|&b| b == 0xEE));
+            assert!(got_boot[1024..].iter().all(|&b| b == 0xFF));
+
+            // Simulate legacy peer rejecting/closing auxiliary lanes: traffic falls back to bootstrap!
+            answerer.prio_lane.close().await;
+            answerer.audio_lane.close().await;
+            offerer.prio_lane.disable().await;
+            offerer.audio_lane.disable().await;
+
+            offerer
+                .send_bytes_priority(Bytes::from_static(b"fallback-prio"))
+                .await
+                .unwrap();
+            offerer
+                .send_bytes_unreliable(Bytes::from_static(b"fallback-audio"))
+                .await
+                .unwrap();
+            assert_eq!(
+                &timeout(Duration::from_secs(5), answerer.next())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap()[..],
+                b"fallback-prio"
+            );
+            assert_eq!(
+                &timeout(Duration::from_secs(5), answerer.next())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap()[..],
+                b"fallback-audio"
+            );
+
+            offerer.close().await;
+            answerer.close().await;
+        };
+        timeout(Duration::from_secs(40), body)
+            .await
+            .expect("multi-lane WebRTC test timed out");
     }
 }
